@@ -69,6 +69,19 @@ python -m http.server 8000
 | createdAt | ISO string | 创建时间 |
 | updatedAt | ISO string | 更新时间 |
 
+## 数据恢复与回归测试
+
+本地 JSON 导入与 Gist 恢复共用字段/ID校验；整批有效后先保存旧数据副本再写入。
+提交后处理失败时回滚，首次导入也能恢复到原先无主键的状态。Gist 缺少 components.json 时拒绝恢复，不会把它当作空数组覆盖旧数据。
+
+在项目目录运行（Node.js 18+，无需安装依赖）：
+
+```bash
+node --test tests/import-regression.test.cjs
+```
+
+测试使用内存存储和受控 Gist 响应，不连接 GitHub、不改用户浏览器数据。
+
 ## License
 
 MIT

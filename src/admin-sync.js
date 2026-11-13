@@ -7,7 +7,10 @@ import {
 import {
   settingsRead,
   settingsWrite,
-  storageWrite,
+  storageRead,
+  parseImportedText,
+  storageWriteWithBackup,
+  storageRestoreBackup,
   summarizeChanges,
   nowIso,
   escapeHtml,
@@ -93,27 +96,22 @@ export async function findGistFile(gist, filename = 'components.json') {
   return file || null;
 }
 
-// 解析 Gist 中的元器件 JSON，内容非法时给出可读的中文报错
+// 本地导入与 Gist 恢复共用同一份整批校验，避免两处 schema 随维护漂移。
 function parseGistComponents(text) {
-  let data;
   try {
-    data = JSON.parse(text);
-  } catch {
-    throw new Error('Gist 文件内容不是有效的 JSON');
+    return parseImportedText(text).map((item) => ({
+      ...item,
+      quantity: Number.isFinite(item.quantity) ? Math.trunc(item.quantity) : 0,
+    }));
+  } catch (error) {
+    throw new Error('Gist 数据无效：' + error.message);
   }
-  if (!Array.isArray(data)) {
-    throw new Error('Gist 数据格式不正确，需要是 JSON 数组');
-  }
-  return data.map((item) => ({
-    ...item,
-    quantity: Number.isFinite(item.quantity) ? Math.max(0, Math.trunc(item.quantity)) : 0,
-  }));
 }
 
 export async function readGistContent(gist, filename = 'components.json') {
   const file = await findGistFile(gist, filename);
   if (!file || typeof file.content === 'undefined') {
-    return [];
+    throw new Error('Gist 中缺少可恢复的 components.json，未改动本地数据');
   }
   if (file.truncated && file.raw_url) {
     const response = await fetchOrThrow(file.raw_url);
@@ -149,18 +147,38 @@ export async function syncFromGist() {
       return;
     }
 
-    if (!storageWrite(remoteItems)) {
-      showToast('恢复失败：' + STORAGE_WRITE_ERROR_MESSAGE, { isError: true });
-      return;
+    // 先备份再提交；禁止为了受限测试环境降级到无备份写入。
+    let committed = false;
+    try {
+      if (!storageWriteWithBackup(remoteItems)) {
+        showToast('恢复失败：' + STORAGE_WRITE_ERROR_MESSAGE, { isError: true });
+        return;
+      }
+      committed = true;
+      state.items = remoteItems;
+      settingsWrite({ ...currentSettings, gistUrl, lastSyncAt: nowIso() });
+      refreshFilters();
+      renderAdminList();
+      renderDetail();
+      renderInventory();
+      renderSyncStatus();
+      showToast('已从 Gist 恢复');
+    } catch (error) {
+      // 已写入但后续渲染异常：回滚到恢复前的数据，避免「界面报错但新数据已落盘」
+      if (committed && storageRestoreBackup()) {
+        state.items = storageRead();
+        refreshFilters();
+        renderAdminList();
+        renderDetail();
+        renderInventory();
+        renderSyncStatus();
+        showToast('恢复后处理异常，已回滚到恢复前数据：' + (error.message || '未知错误'), {
+          isError: true,
+        });
+      } else {
+        throw error;
+      }
     }
-    state.items = remoteItems;
-    settingsWrite({ ...currentSettings, gistUrl, lastSyncAt: nowIso() });
-    refreshFilters();
-    renderAdminList();
-    renderDetail();
-    renderInventory();
-    renderSyncStatus();
-    showToast('已从 Gist 恢复');
   } catch (error) {
     console.error(error);
     showToast(error.message || '同步失败');

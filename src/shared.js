@@ -1,6 +1,8 @@
 export const STORAGE_KEY = 'solder_pm.components.v1';
 export const SETTINGS_KEY = 'solder_pm.settings.v1';
 export const AUTH_KEY = 'solder_pm.auth.v1';
+// 整批导入/恢复前保存的旧数据副本键名，用于出错时回滚
+export const STORAGE_BACKUP_KEY = 'solder_pm.components.backup.v1';
 
 export const emptyState = {
   id: null,
@@ -73,6 +75,56 @@ export function storageWrite(items) {
     return true;
   } catch (error) {
     console.error('保存数据失败', error);
+    return false;
+  }
+}
+
+/**
+ * 原子提交整批数据：先把旧值原样存入备份键，再一次性写入新值。
+ * 调用方应在数据全量校验通过后使用；写入失败返回 false，由调用方决定提示与回滚。
+ * 备份内容为 { existed, value }：existed 记录事务前主键是否存在，
+ * 这样「事务前没有主键」与「没有可回滚的备份」两种情形才能区分开。
+ */
+export function storageWriteWithBackup(items) {
+  try {
+    const previous = localStorage.getItem(STORAGE_KEY);
+    const next = JSON.stringify(items);
+    localStorage.setItem(
+      STORAGE_BACKUP_KEY,
+      JSON.stringify({ existed: previous !== null, value: previous }),
+    );
+    localStorage.setItem(STORAGE_KEY, next);
+    return true;
+  } catch (error) {
+    console.error('保存数据失败', error);
+    return false;
+  }
+}
+
+/**
+ * 从备份键恢复上一次提交前的数据，供导入/恢复异常时回滚。
+ * 事务前本无主键时移除主键，恢复到「无数据」状态。
+ * @returns {boolean} 是否成功恢复（无备份或恢复失败返回 false）
+ */
+export function storageRestoreBackup() {
+  try {
+    const raw = localStorage.getItem(STORAGE_BACKUP_KEY);
+    if (raw === null) return false;
+    const entry = JSON.parse(raw);
+    // 旧格式备份（直接存原始数据）：按「事务前有旧值」恢复
+    if (!entry || typeof entry !== 'object' || typeof entry.existed !== 'boolean') {
+      localStorage.setItem(STORAGE_KEY, raw);
+      return true;
+    }
+    if (entry.existed) {
+      if (typeof entry.value !== 'string') return false;
+      localStorage.setItem(STORAGE_KEY, entry.value);
+      return true;
+    }
+    localStorage.removeItem(STORAGE_KEY);
+    return true;
+  } catch (error) {
+    console.error('恢复备份数据失败', error);
     return false;
   }
 }
@@ -212,9 +264,20 @@ export async function authWritePassword(password) {
   );
 }
 
-export function authClear() {
-  localStorage.removeItem(AUTH_KEY);
+// 仅清理登录会话标志：退出登录使用，不触碰已存储的管理密码
+export function authClearSession() {
   sessionStorage.removeItem('solder_pm.admin_ok');
+}
+
+// 仅重置管理密码（清空密码哈希），与退出登录在代码层面彻底分离
+export function authResetPassword() {
+  localStorage.removeItem(AUTH_KEY);
+}
+
+// 彻底清除认证信息（密码 + 会话），供显式重置场景使用
+export function authClear() {
+  authResetPassword();
+  authClearSession();
 }
 
 export function authIsLoggedIn() {
@@ -245,22 +308,41 @@ export async function authLogin(password) {
 }
 
 export function authLogout() {
-  authClear();
+  // 退出登录只结束会话，保留 AUTH_KEY 中的密码哈希，
+  // 避免下次登录误入「首次设置密码」分支而绕过访问限制
+  authClearSession();
 }
 
 export function summarizeChanges(base, target) {
-  const added = target.filter((item) => !base.some((existing) => existing.id === item.id));
-  const removed = base.filter((item) => !target.some((existing) => existing.id === item.id));
-  const maybeUpdated = target.filter((item) => {
-    const current = base.find((existing) => existing.id === item.id);
-    return current ? current.updatedAt !== item.updatedAt : false;
+  // 以 id 为键建索引，线性计算新增/删除/更新，避免 some/find 的二次扫描。
+  // 只记录 base 中首次出现的 id，与旧实现 find 的语义保持一致。
+  const baseById = new Map();
+  base.forEach((item) => {
+    if (!baseById.has(item.id)) baseById.set(item.id, item);
   });
+  const targetIds = new Set(target.map((item) => item.id));
+
+  let added = 0;
+  let removed = 0;
+  let maybeUpdated = 0;
+  target.forEach((item) => {
+    const current = baseById.get(item.id);
+    if (!current) {
+      added += 1;
+    } else if (current.updatedAt !== item.updatedAt) {
+      maybeUpdated += 1;
+    }
+  });
+  base.forEach((item) => {
+    if (!targetIds.has(item.id)) removed += 1;
+  });
+
   return {
     totalBase: base.length,
     totalTarget: target.length,
-    added: added.length,
-    removed: removed.length,
-    maybeUpdated: maybeUpdated.length,
+    added,
+    removed,
+    maybeUpdated,
   };
 }
 
@@ -277,15 +359,79 @@ export function getSortedItems(items, sortKey, sortDirection) {
   return sorted;
 }
 
+// 导入记录允许的文本字段（缺失时回退为空串）
+const IMPORT_TEXT_FIELDS = ['name', 'category', 'package', 'location', 'datasheet', 'notes'];
+// 时间字段允许 null（与 emptyState 默认值一致）
+const IMPORT_DATE_FIELDS = ['createdAt', 'updatedAt'];
+
+// 单条记录的 schema 校验与规范化。注意：src/admin-sync.js 的 parseGistComponents
+// 内联了同一套规则（该函数会被单独抽取到受限沙箱执行，拿不到模块导入），改规则时需同步。
+function normalizeImportedItem(item, index) {
+  const label = `第 ${index + 1} 条记录`;
+  if (item === null || typeof item !== 'object' || Array.isArray(item)) {
+    throw new Error(`${label}不是有效对象`);
+  }
+  // id 必填且为非空字符串，保证后续按 id 比对/渲染时不会出现歧义
+  if (typeof item.id !== 'string' || !item.id.trim()) {
+    throw new Error(`${label}缺少 id，或 id 不是非空字符串`);
+  }
+  IMPORT_TEXT_FIELDS.forEach((field) => {
+    if (item[field] !== undefined && typeof item[field] !== 'string') {
+      throw new Error(`${label}的 ${field} 必须是字符串（实际为 ${typeof item[field]}）`);
+    }
+  });
+  IMPORT_DATE_FIELDS.forEach((field) => {
+    const value = item[field];
+    if (value !== undefined && value !== null && typeof value !== 'string') {
+      throw new Error(`${label}的 ${field} 必须是字符串或 null（实际为 ${typeof value}）`);
+    }
+  });
+  // 数值范围：quantity 若提供，必须是非负有限数（数量不允许负数/NaN/Infinity）
+  if (item.quantity !== undefined && item.quantity !== null) {
+    if (typeof item.quantity !== 'number' || !Number.isFinite(item.quantity) || item.quantity < 0) {
+      throw new Error(`${label}的 quantity 必须是非负有限数值`);
+    }
+  }
+  // 规范化：补齐默认字段，同时保留用户已有定制字段（如 quantity）
+  return {
+    ...item,
+    name: item.name ?? '',
+    category: item.category ?? '',
+    package: item.package ?? '',
+    location: item.location ?? '',
+    datasheet: item.datasheet ?? '',
+    notes: item.notes ?? '',
+    createdAt: item.createdAt ?? null,
+    updatedAt: item.updatedAt ?? null,
+  };
+}
+
 export function parseImportedText(text) {
-  const data = JSON.parse(text);
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error('导入文件不是有效的 JSON');
+  }
   if (!Array.isArray(data)) {
     throw new Error('导入文件格式不正确，需要是数组');
   }
-  return data.map((item) => ({
-    ...emptyState,
-    ...item,
-  }));
+  // 先规范化整批并全量校验（含唯一 id），任何坏数据都在写入前被拒绝
+  const seenIds = new Set();
+  const normalized = data.map((item, index) => {
+    const result = normalizeImportedItem(item, index);
+    if (seenIds.has(result.id)) {
+      throw new Error(`第 ${index + 1} 条记录的 id 与前面重复：${result.id}`);
+    }
+    seenIds.add(result.id);
+    return result;
+  });
+  // 渲染可用性检查：写入前确认类别字段不会让渲染链路抛错（如 null.trim）
+  normalized.forEach((item) => {
+    resolveCategoryKey(item.category);
+    getPackageSuggestions(item.category);
+  });
+  return normalized;
 }
 
 export function resolveCategoryKey(category = '') {

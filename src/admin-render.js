@@ -12,6 +12,9 @@ import {
 } from './admin-state.js';
 import {
   storageWrite,
+  storageWriteWithBackup,
+  storageRestoreBackup,
+  storageRead,
   settingsRead,
   generateId,
   nowIso,
@@ -384,26 +387,41 @@ export function exportJson() {
 export function importJson(file) {
   const reader = new FileReader();
   reader.onload = () => {
+    let committed = false;
+    const rerender = () => {
+      refreshFilters();
+      renderAdminList();
+      renderDetail();
+      renderInventory();
+    };
     try {
+      // 规范化、全量校验与渲染可用性检查都在 parseImportedText 内完成；
+      // 坏数据会在写入前被拒绝，不会再出现「界面报错但坏数据已落盘」。
       const remoteItems = parseImportedText(reader.result);
       const summary = summarizeChanges(state.items, remoteItems);
       if (!confirm(`将导入 ${summary.totalTarget} 条记录，其中新增 ${summary.added} 条、删除 ${summary.removed} 条，是否继续？`)) {
         showToast('已取消导入');
         return;
       }
-      if (!storageWrite(remoteItems)) {
+      // 原子提交：一次性写入，并把旧值保存到备份键以便回滚
+      if (!storageWriteWithBackup(remoteItems)) {
         showToast('导入失败：' + STORAGE_WRITE_ERROR_MESSAGE, { isError: true });
         return;
       }
+      committed = true;
       state.items = remoteItems;
-      refreshFilters();
-      renderAdminList();
-      renderDetail();
-      renderInventory();
+      rerender();
       showToast('导入成功');
     } catch (error) {
       console.error(error);
-      showToast(error.message || '导入失败');
+      // 已写入但后续处理异常：回滚到提交前的副本，不静默覆盖用户数据
+      if (committed && storageRestoreBackup()) {
+        state.items = storageRead();
+        rerender();
+        showToast('导入后处理异常，已回滚到导入前数据：' + (error.message || '未知错误'), { isError: true });
+      } else {
+        showToast(error.message || '导入失败');
+      }
     }
   };
   reader.readAsText(file);
