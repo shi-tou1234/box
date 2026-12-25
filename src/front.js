@@ -23,12 +23,22 @@ const state = {
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => Array.from(document.querySelectorAll(selector));
 
-function debounce(fn, wait = 150) {
-  let timer;
-  return (...args) => {
-    clearTimeout(timer);
-    timer = setTimeout(() => fn(...args), wait);
-  };
+// 两个搜索框共用一个待执行任务，切页时取消，避免旧输入把用户带回目录。
+let searchTimer;
+function queueSearch(value) {
+  state.searchText = value;
+  for (const field of [$('#globalSearch'), $('#invSearch')]) {
+    if (field && field.value !== value) field.value = value;
+  }
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    if (state.currentPage === 'inventory') {
+      renderInventoryView();
+    } else if (value.trim()) {
+      state.filterCategory = 'all';
+      switchPage('inventory');
+    }
+  }, 150);
 }
 
 /* --------------------------------------------------------------------------
@@ -185,6 +195,8 @@ function timeAgo(iso) {
 /* --------------------------------------------------------------------------
    衍生数据
 -------------------------------------------------------------------------- */
+// 前台条目只读，按对象缓存检索文本，新数据对象会自动使用新索引。
+const searchIndex = new WeakMap();
 function getFilteredItems() {
   const text = state.searchText.trim().toLowerCase();
   return state.items.filter((item) => {
@@ -192,9 +204,11 @@ function getFilteredItems() {
       if (getVisualKey(item.category) !== state.filterCategory) return false;
     }
     if (text) {
-      const hay = [item.name, item.package, item.location, item.notes, item.category]
-        .filter(Boolean).join(' ').toLowerCase();
-      if (!hay.includes(text)) return false;
+      if (!searchIndex.has(item)) {
+        searchIndex.set(item, [item.name, item.package, item.location, item.notes, item.category]
+          .filter(Boolean).join(' ').toLowerCase());
+      }
+      if (!searchIndex.get(item).includes(text)) return false;
     }
     return true;
   });
@@ -352,7 +366,7 @@ function renderInventory() {
       <div style="margin-left: auto; display: flex; gap: 8px; align-items: center;">
         <div class="hub-search" style="width: 240px; margin: 0; position: relative;">
           <i class="fa-solid fa-magnifying-glass"></i>
-          <input type="text" placeholder="搜索名称、位置..." id="invSearch" style="padding: 6px 12px 6px 32px; font-size: 12px;" />
+          <input type="text" placeholder="搜索名称、位置..." id="invSearch" aria-label="搜索库存" style="padding: 6px 12px 6px 32px; font-size: 12px;" />
         </div>
         <div class="view-toggle">
           <button class="${state.viewMode === 'grid' ? 'is-active' : ''}" data-view="grid" title="网格视图" type="button"><i class="fa-solid fa-grip"></i></button>
@@ -361,6 +375,7 @@ function renderInventory() {
       </div>
     </div>
 
+    <p id="inventoryCount" role="status" class="page-title__crumb"></p>
     <div id="inventoryView"></div>
   `;
 }
@@ -369,7 +384,9 @@ function renderInventoryView() {
   const view = $('#inventoryView');
   if (!view) return;
 
+  clearTimeout(searchTimer);
   const filtered = getFilteredItems();
+  $('#inventoryCount').textContent = `显示 ${filtered.length} / ${state.items.length} 种元器件`;
 
   if (!filtered.length) {
     view.innerHTML = `<div class="hub-empty"><i class="fa-solid fa-magnifying-glass"></i>未找到匹配的元器件</div>`;
@@ -620,6 +637,7 @@ const PAGE_TITLES = {
 };
 
 function switchPage(page) {
+  clearTimeout(searchTimer);
   state.currentPage = page;
   const [t, s] = PAGE_TITLES[page] || ['', ''];
   $('#pageTitle').innerHTML = `${t}<span class="page-title__crumb">${s}</span>`;
@@ -765,30 +783,28 @@ function renderPlaceholder(title) {
 }
 
 function bindInventoryControls() {
-  $$('#filterGroup .chip').forEach((chip) => {
-    chip.addEventListener('click', () => {
-      $$('#filterGroup .chip').forEach((c) => c.classList.remove('is-active'));
-      chip.classList.add('is-active');
-      state.filterCategory = chip.dataset.cat;
+  const search = $('#invSearch');
+  search.value = state.searchText;
+  search.addEventListener('input', () => queueSearch(search.value));
+
+  function bindChoices(selector, key, field) {
+    const buttons = $$(selector);
+    function update() {
+      for (const button of buttons) {
+        const selected = button.dataset[key] === state[field];
+        button.classList.toggle('is-active', selected);
+        button.setAttribute('aria-pressed', String(selected));
+      }
+    }
+    update();
+    buttons.forEach(button => button.addEventListener('click', () => {
+      state[field] = button.dataset[key];
+      update();
       renderInventoryView();
-    });
-  });
-  $$('.view-toggle button').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      $$('.view-toggle button').forEach((b) => b.classList.remove('is-active'));
-      btn.classList.add('is-active');
-      state.viewMode = btn.dataset.view;
-      renderInventoryView();
-    });
-  });
-  const invSearch = $('#invSearch');
-  if (invSearch) {
-    const runSearch = debounce((value) => {
-      state.searchText = value;
-      renderInventoryView();
-    });
-    invSearch.addEventListener('input', (e) => runSearch(e.target.value));
+    }));
   }
+  bindChoices('#filterGroup .chip', 'cat', 'filterCategory');
+  bindChoices('.view-toggle button', 'view', 'viewMode');
 }
 
 /* --------------------------------------------------------------------------
@@ -879,23 +895,7 @@ function init() {
     }
   });
 
-  // 全局搜索：在元器件库页同步筛选，其它页跳转到元器件库（防抖减少重渲染）
-  const runGlobalSearch = debounce((value) => {
-    state.searchText = value;
-    if (state.currentPage !== 'inventory') {
-      state.filterCategory = 'all';
-      switchPage('inventory');
-      const invSearch = $('#invSearch');
-      if (invSearch) invSearch.value = value;
-    } else {
-      const invSearch = $('#invSearch');
-      if (invSearch && invSearch.value !== value) {
-        invSearch.value = value;
-      }
-      renderInventoryView();
-    }
-  });
-  $('#globalSearch').addEventListener('input', (e) => runGlobalSearch(e.target.value));
+  $('#globalSearch').addEventListener('input', e => queueSearch(e.target.value));
 
   // 详情弹窗：点击背景关闭
   $('#detailDialog')?.addEventListener('click', (e) => {
